@@ -326,19 +326,27 @@ static void sendKnobPage() {
   h += KNOB_PIN_SW;
   h += F("</p></div><form method=\"post\" action=\"/knob\">");
 
-  h += F("<div class=\"card\"><b>Bulbs this knob controls</b>");
+  h += F("<div class=\"card\"><b>Bulbs this knob controls</b>"
+         "<label style=\"color:inherit\"><input type=\"radio\" name=\"grp\" value=\"all\" onchange=\"g()\"");
+  if (g_knob.allBulbs) h += F(" checked");
+  h += F("> <b>All my bulbs</b> &mdash; new bulbs join automatically</label>"
+         "<label style=\"color:inherit\"><input type=\"radio\" name=\"grp\" value=\"pick\" onchange=\"g()\"");
+  if (!g_knob.allBulbs) h += F(" checked");
+  h += F("> <b>Only these bulbs:</b></label><div id=\"pick\" style=\"padding-left:24px\">");
+  const String picked = "," + g_knob.targets + ",";
   for (int i = 0; i < g_bulbCount; i++) {
     const Bulb& b = g_bulbs[i];
     h += F("<label style=\"color:inherit\"><input type=\"checkbox\" name=\"t\" value=\"");
     h += htmlEscape(b.cfg.id);
-    h += g_knob.targets.length() && knobIsSelected(b) ? F("\" checked> ") : F("\"> ");
+    h += picked.indexOf("," + b.cfg.id + ",") >= 0 ? F("\" checked> ") : F("\"> ");
     h += htmlEscape(b.cfg.name);
     h += F("</label>");
   }
   if (!g_bulbCount) h += F("<p class=\"hint\">No bulbs found yet.</p>");
-  h += F("<p class=\"hint\">Tick none to control every bulb. With several bulbs ticked they move "
-         "together; the “Switch knob to next bulb” action steps through them one at a time "
-         "(the chosen bulb blinks, and after 30 s idle it goes back to all of them).</p></div>");
+  h += F("</div><p class=\"hint\">The chosen bulbs act as one group: they turn on, off and dim "
+         "together.</p></div><script>function g(){const a=document.querySelector('[name=grp][value=all]')"
+         ".checked;document.querySelectorAll('#pick input').forEach(c=>c.disabled=a);"
+         "document.getElementById('pick').style.opacity=a?.5:1}</script>");
 
   h += F("<div class=\"card\"><b>Turning</b>");
   addRange(h, "slow", "Step when turning slowly", g_knob.slowStep, 1, 20, "%");
@@ -362,24 +370,30 @@ static void sendKnobPage() {
   h += F("<p class=\"hint\">Leave double click on “Do nothing” so single clicks react instantly.</p>");
   addActionSelect(h, "hold", "Press &amp; hold", g_knob.hold);
   addRange(h, "holdms", "Hold time", g_knob.holdMs, 300, 2000, " ms");
+  addRange(h, "guard", "Click guard", g_knob.guardMs, 0, 1000, " ms");
+  h += F("<p class=\"hint\">After a click, extra presses this soon are ignored, so an accidental "
+         "double tap doesn't toggle twice. Presses while you're turning the knob are ignored too.</p>");
   addRange(h, "night", "Night light level", g_knob.nightPct, 1, 50, "%");
   h += F("</div><button class=\"primary\" type=\"submit\">Save</button></form>"
          "<footer><a class=\"btn\" href=\"/\">&larr; Back to lights</a></footer>"
          "<script>async function k(){try{const j=await (await fetch('/api/knob')).json();"
          "document.getElementById('kt').textContent=j.target;"
-         "document.getElementById('ki').textContent=j.last}catch(e){}}k();setInterval(k,500)</script>"
+         "document.getElementById('ki').textContent=j.last}catch(e){}}k();g();setInterval(k,500)</script>"
          "</main></body></html>");
   g_server.send(200, "text/html", h);
 }
 
 static void handleKnobSave() {
-  String targets;
-  for (int i = 0; i < g_server.args(); i++) {
-    if (g_server.argName(i) != "t") continue;
-    if (targets.length()) targets += ",";
-    targets += g_server.arg(i);
+  g_knob.allBulbs = g_server.arg("grp") != "pick";
+  if (!g_knob.allBulbs) {  // in "all" mode the boxes are disabled, so keep the old picks
+    String targets;
+    for (int i = 0; i < g_server.args(); i++) {
+      if (g_server.argName(i) != "t") continue;
+      if (targets.length()) targets += ",";
+      targets += g_server.arg(i);
+    }
+    g_knob.targets = targets;
   }
-  g_knob.targets = targets;
   g_knob.slowStep = constrain(g_server.arg("slow").toInt(), 1, 20);
   g_knob.fastStep = constrain(g_server.arg("fast").toInt(), 1, 50);
   g_knob.turnOn = g_server.hasArg("turnon");
@@ -390,6 +404,7 @@ static void handleKnobSave() {
   g_knob.hold = g_server.arg("hold");
   g_knob.holdMs = constrain(g_server.arg("holdms").toInt(), 300, 2000);
   g_knob.nightPct = constrain(g_server.arg("night").toInt(), 1, 50);
+  g_knob.guardMs = constrain(g_server.arg("guard").toInt(), 0, 1000);
   g_knobFocus = -1;
   knobSaveSettings();
   g_server.sendHeader("Location", "/knob?saved=1");

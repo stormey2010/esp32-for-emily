@@ -73,9 +73,10 @@ For example `http://192.168.1.57/`. It's plain HTTP on **port 80**, so you don't
 > Tip: give the ESP32 a fixed IP (a "DHCP reservation") in your router so the address never changes.
 
 - **Knob** (`http://<ESP32's IP>/knob`): the knob's settings page:
-  - **Bulbs this knob controls:** tick one or several. Ticked bulbs move together. Tick none to control every bulb.
+  - **Bulbs this knob controls:** choose **All my bulbs** (the default group, which includes any new bulbs automatically) or **Only these bulbs**, then tick the ones you want. The chosen bulbs act as one group: they turn on, off and dim together.
   - **Step when turning slowly / spinning fast:** for example, 2% per click when turning slowly, up to 10% per click when spinning fast. The step grows smoothly with speed. Set both the same to get fixed steps.
-  - **Single click / double click / press & hold:** choose an action for each: toggle, full brightness, night light (a dim level you set), switch knob to next bulb, all lights on, all lights off, or do nothing. Defaults: click = toggle, hold = next bulb, double click = do nothing. With double click off, single clicks react instantly; with it on, the ESP32 waits about 0.3 s for a second click.
+  - **Single click / double click / press & hold:** choose an action for each: toggle, full brightness, night light (a dim level you set), switch knob to next bulb, all lights on, all lights off, or do nothing. Defaults: click = toggle, hold = full brightness, double click = do nothing. With double click off, single clicks react instantly; with it on, the ESP32 waits about 0.3 s for a second click.
+  - **Click guard** (default 250 ms): after a click fires, any extra press within this time is ignored, so an accidental double tap or a bouncy switch never toggles twice. Presses while you are turning the knob are ignored too. Every press also has to be held steady for 30 ms to count, which filters out switch bounce.
   - **Switch knob to next bulb:** each use moves the knob to the next ticked bulb on its own, then back to all of them. The selected bulb blinks so you can see which one it is. After 30 s without use, it goes back to controlling all ticked bulbs.
 - **Re-sync bulbs from AiDot**: press this after adding or removing bulbs in the AiDot app.
 - **Settings**: change your Wi-Fi or AiDot login, or **Erase everything**, which wipes all settings and goes back to the `ESP32` setup Wi-Fi.

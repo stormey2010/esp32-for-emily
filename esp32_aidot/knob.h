@@ -59,21 +59,25 @@ struct KnobSettings {
   int stepsPerDetent = 4;
   String click = "toggle";
   String dbl = "none";  // "none" = single clicks fire instantly (no double-click wait)
-  String hold = "next";
+  String hold = "full";
   int holdMs = 600;
   int nightPct = 10;
-  String targets;  // comma-separated bulb ids; empty = all bulbs
+  int guardMs = 250;     // ignore a new press this soon after a click fired
+  bool allBulbs = true;  // true: every bulb, incl. ones added later. false: only `targets`
+  String targets;        // comma-separated bulb ids picked on the Knob page
 };
 
 static KnobSettings g_knob;
 // Plain copies for the button task (Strings aren't safe to read across tasks).
 static volatile bool g_knobDblOn = false, g_knobHoldOn = true;
 static volatile int g_knobHoldMs = 600;
+static volatile int g_knobGuardMs = 250;
 
 static void knobApplyFlags() {
   g_knobDblOn = g_knob.dbl != "none";
   g_knobHoldOn = g_knob.hold != "none";
   g_knobHoldMs = g_knob.holdMs;
+  g_knobGuardMs = g_knob.guardMs;
 }
 
 static void knobLoadSettings() {
@@ -86,10 +90,12 @@ static void knobLoadSettings() {
   g_knob.stepsPerDetent = p.getInt("spd", 4);
   g_knob.click = p.getString("click", "toggle");
   g_knob.dbl = p.getString("dbl", "none");
-  g_knob.hold = p.getString("hold", "next");
+  g_knob.hold = p.getString("hold", "full");
   g_knob.holdMs = p.getInt("holdms", 600);
   g_knob.nightPct = p.getInt("night", 10);
+  g_knob.guardMs = p.getInt("guard", 250);
   g_knob.targets = p.getString("targets", "");
+  g_knob.allBulbs = p.getBool("all", g_knob.targets.isEmpty());
   p.end();
   knobApplyFlags();
 }
@@ -107,7 +113,9 @@ static void knobSaveSettings() {
   p.putString("hold", g_knob.hold);
   p.putInt("holdms", g_knob.holdMs);
   p.putInt("night", g_knob.nightPct);
+  p.putInt("guard", g_knob.guardMs);
   p.putString("targets", g_knob.targets);
+  p.putBool("all", g_knob.allBulbs);
   p.end();
   knobApplyFlags();
 }
@@ -156,8 +164,12 @@ static void IRAM_ATTR knobEncoderIsr() {
 }
 
 static void knobButtonTask(void*) {
-  bool stable = false, lastRaw = false, waitingSecond = false, holdFired = false;
-  uint32_t changedAt = 0, pressedAt = 0, releasedAt = 0;
+  bool stable = false, lastRaw = false, waitingSecond = false, holdFired = false, ignoring = false;
+  uint32_t changedAt = 0, pressedAt = 0, releasedAt = 0, lastFireMs = 0;
+  auto fire = [&](KnobEvent e) {
+    xQueueSend(g_knobQueue, &e, 0);
+    lastFireMs = millis();
+  };
   for (;;) {
     const uint32_t now = millis();
     const bool raw = digitalRead(KNOB_PIN_SW) == LOW;
@@ -165,35 +177,45 @@ static void knobButtonTask(void*) {
       lastRaw = raw;
       changedAt = now;
     }
-    if (raw != stable && now - changedAt >= 25) {  // debounced edge
+    // Debounce: the contact must stay put for 30 ms before it counts as a press/release.
+    if (raw != stable && now - changedAt >= 30) {
       stable = raw;
-      if (stable) {
+      if (stable) {  // ---- pressed
         pressedAt = now;
         holdFired = false;
-      } else if (!holdFired) {
-        KnobEvent e = KNOB_CLICK;
+        int64_t lastTurnUs;
+        portENTER_CRITICAL(&g_knobMux);
+        lastTurnUs = g_lastDetentUs;
+        portEXIT_CRITICAL(&g_knobMux);
+        // Ignore the press if it's a stray re-press right after a click fired (click
+        // guard), or if the knob is being turned (cheap knobs jiggle the switch).
+        const bool tooSoon =
+            !waitingSecond && lastFireMs && now - lastFireMs < (uint32_t)g_knobGuardMs;
+        const bool turning = lastTurnUs && esp_timer_get_time() - lastTurnUs < 150000;
+        ignoring = tooSoon || turning;
+      } else if (ignoring) {  // ---- released an ignored press
+        ignoring = false;
+      } else if (!holdFired) {  // ---- released a real press
         if (!g_knobDblOn) {
-          xQueueSend(g_knobQueue, &e, 0);
+          fire(KNOB_CLICK);
         } else if (waitingSecond) {
           waitingSecond = false;
-          e = KNOB_DOUBLE;
-          xQueueSend(g_knobQueue, &e, 0);
+          fire(KNOB_DOUBLE);
         } else {
           waitingSecond = true;
           releasedAt = now;
         }
       }
     }
-    if (stable && !holdFired && g_knobHoldOn && now - pressedAt >= (uint32_t)g_knobHoldMs) {
+    if (stable && !ignoring && !holdFired && g_knobHoldOn &&
+        now - pressedAt >= (uint32_t)g_knobHoldMs) {
       holdFired = true;
       waitingSecond = false;
-      KnobEvent e = KNOB_HOLD;
-      xQueueSend(g_knobQueue, &e, 0);
+      fire(KNOB_HOLD);
     }
     if (waitingSecond && !stable && now - releasedAt > 300) {
       waitingSecond = false;
-      KnobEvent e = KNOB_CLICK;
-      xQueueSend(g_knobQueue, &e, 0);
+      fire(KNOB_CLICK);
     }
     vTaskDelay(pdMS_TO_TICKS(5));
   }
@@ -231,7 +253,7 @@ static KnobRestore g_knobRestore[MAX_BULBS];
 static int g_knobRestoreCount = 0;
 
 static bool knobIsSelected(const Bulb& b) {
-  if (!g_knob.targets.length()) return true;
+  if (g_knob.allBulbs) return true;
   return ("," + g_knob.targets + ",").indexOf("," + b.cfg.id + ",") >= 0;
 }
 
@@ -252,8 +274,8 @@ static int knobTargets(int* out) {
 static String knobTargetLabel() {
   int t[MAX_BULBS];
   int n = knobTargets(t);
-  if (!n) return "no bulbs";
-  if (g_knobFocus < 0 && !g_knob.targets.length() && n > 1) return "all lights";
+  if (!n) return g_knob.allBulbs ? "no bulbs found yet" : "no bulbs picked (see Knob settings)";
+  if (g_knobFocus < 0 && g_knob.allBulbs) return "all lights";
   String s;
   for (int i = 0; i < n; i++) s += (i ? ", " : "") + g_bulbs[t[i]].cfg.name;
   return s;
