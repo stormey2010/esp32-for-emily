@@ -4,6 +4,7 @@ A tiny standalone ESP32 firmware that controls **AiDot** Wi-Fi bulbs (on/off + b
 
 - **Setup:** join the ESP32's Wi-Fi, then type in your Wi-Fi details and your AiDot app login.
 - **Control:** use the web page on your home network: on/off, a brightness slider per bulb, and All on / All off.
+- **Knob:** an optional rotary encoder (KY-040 style). Turn it for brightness (slow turns make fine steps, fast spins make big jumps), click it to toggle, and set what a double click or hold does.
 - **Local:** the AiDot cloud is used once to download each bulb's key. After that the ESP32 talks to the bulbs directly over your LAN, encrypted, so it keeps working even if the AiDot cloud is down.
 
 Colour, colour temperature and effects are left out on purpose to keep it simple.
@@ -22,7 +23,34 @@ Colour, colour temperature and effects are left out on purpose to keep it simple
 1. Install the *esp32* board package (Boards Manager) and the **ArduinoJson** library (v7).
 2. Open `esp32_aidot/esp32_aidot.ino`, pick your board, then Upload.
 
-## 2. Set it up (first boot)
+## 2. Wire the rotary knob (optional)
+
+Your knob has 5 pins: **CLK, DT, SW, +, GND**. Connect them like this:
+
+| Knob pin | ESP32 dev board (ESP32-WROOM "esp32dev") | ESP32-S3 / ESP32-C3 boards |
+|---|---|---|
+| **CLK** | **GPIO 32** (labelled `D32` / `32`) | GPIO 4 |
+| **DT** | **GPIO 33** (`D33` / `33`) | GPIO 5 |
+| **SW** (push button) | **GPIO 25** (`D25` / `25`) | GPIO 6 |
+| **+** | **3V3** (3.3 V pin) | 3V3 |
+| **GND** | **GND** | GND |
+
+```
+  Knob            ESP32 dev board
+  ─────           ───────────────
+  CLK  ─────────  GPIO 32
+  DT   ─────────  GPIO 33
+  SW   ─────────  GPIO 25
+  +    ─────────  3V3      ← 3.3 V, NOT 5V/VIN
+  GND  ─────────  GND
+```
+
+- Connect **+ to 3V3, not 5V or VIN**. The knob's pull-up resistors connect to `+`, so 5 V there would put 5 V on the ESP32's pins.
+- These pins were picked because they're safe on every common dev board: they aren't boot or flash pins, and they have internal pull-ups.
+- **Different pins:** edit `KNOB_DEFAULT_CLK` / `DT` / `SW` at the top of `esp32_aidot/knob.h`. Or, in PlatformIO, add `build_flags = -DKNOB_PIN_CLK=26 -DKNOB_PIN_DT=27 -DKNOB_PIN_SW=14` to `platformio.ini`. On the classic ESP32, avoid GPIO 0, 2, 5, 12, 15 and 6–11 (boot and flash pins). Avoid 34–39 for SW, because those pins have no pull-ups.
+- **Check the wiring:** open the **Knob** page (below). Its *Live* box shows each turn and click as it happens. If turning right makes the light dimmer, tick **Reverse direction**.
+
+## 3. Set it up (first boot)
 
 1. On your phone or PC, join the Wi-Fi network **`ESP32`** (no password).
 2. A setup page should pop up. If it doesn't, browse to **`http://192.168.4.1/`**.
@@ -32,7 +60,7 @@ Colour, colour temperature and effects are left out on purpose to keep it simple
    - your **country** (the same one you chose in the AiDot app)
 4. Press **Save & connect**. The page shows the ESP32's new IP address. Write it down or bookmark it.
 
-## 3. Use it
+## 4. Use it
 
 Reconnect your phone or PC to your normal Wi-Fi and open:
 
@@ -44,6 +72,11 @@ For example `http://192.168.1.57/`. It's plain HTTP on **port 80**, so you don't
 
 > Tip: give the ESP32 a fixed IP (a "DHCP reservation") in your router so the address never changes.
 
+- **Knob** (`http://<ESP32's IP>/knob`): the knob's settings page:
+  - **Bulbs this knob controls:** tick one or several. Ticked bulbs move together. Tick none to control every bulb.
+  - **Step when turning slowly / spinning fast:** for example, 2% per click when turning slowly, up to 10% per click when spinning fast. The step grows smoothly with speed. Set both the same to get fixed steps.
+  - **Single click / double click / press & hold:** choose an action for each: toggle, full brightness, night light (a dim level you set), switch knob to next bulb, all lights on, all lights off, or do nothing. Defaults: click = toggle, hold = next bulb, double click = do nothing. With double click off, single clicks react instantly; with it on, the ESP32 waits about 0.3 s for a second click.
+  - **Switch knob to next bulb:** each use moves the knob to the next ticked bulb on its own, then back to all of them. The selected bulb blinks so you can see which one it is. After 30 s without use, it goes back to controlling all ticked bulbs.
 - **Re-sync bulbs from AiDot**: press this after adding or removing bulbs in the AiDot app.
 - **Settings**: change your Wi-Fi or AiDot login, or **Erase everything**, which wipes all settings and goes back to the `ESP32` setup Wi-Fi.
 - If the ESP32 can't join your Wi-Fi when it boots (for example, the router is down), it brings the `ESP32` setup network back. If nobody connects, it retries your Wi-Fi every 3 minutes.
@@ -57,6 +90,7 @@ For example `http://192.168.1.57/`. It's plain HTTP on **port 80**, so you don't
 | `GET/POST /api/set?i=0&bri=40` | bulb 0 to 40 % (also turns it on) |
 | `GET/POST /api/set?i=all&on=0` | every bulb off |
 | `POST /api/refresh` | re-download the bulb list from the AiDot cloud |
+| `GET /api/knob` | what the knob currently controls, and its last input |
 
 `i` is the bulb's position in the list, starting at 0.
 
@@ -77,6 +111,7 @@ Files in `esp32_aidot/`:
 |---|---|
 | `esp32_aidot.ino` | Wi-Fi, setup portal, settings storage, web server and API |
 | `aidot_bulb.h` | LAN discovery and the TCP connection to each bulb |
+| `knob.h` | Rotary encoder: interrupt decoder, button click/double/hold, speed-based steps, knob settings |
 | `aidot_cloud.h` | AiDot cloud login and bulb list |
 | `aidot_crypto.h` | Self-contained AES-ECB and RSA-encrypt, so it builds on every ESP32 Arduino core (2.x–4.x) |
 | `web_pages.h` | The web UI |

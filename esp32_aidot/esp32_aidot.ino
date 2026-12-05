@@ -21,6 +21,7 @@
 #include "aidot_bulb.h"
 #include "aidot_cloud.h"
 #include "countries.h"
+#include "knob.h"
 #include "web_pages.h"
 
 static const char* HOSTNAME = "aidot";
@@ -230,6 +231,7 @@ static void handleSave() {
 static void handleState() {
   JsonDocument d;
   d["status"] = g_status;
+  d["knob"] = knobTargetLabel();
   JsonArray a = d["bulbs"].to<JsonArray>();
   for (int i = 0; i < g_bulbCount; i++) {
     const Bulb& b = g_bulbs[i];
@@ -266,6 +268,142 @@ static void handleSet() {
   } else {
     g_server.send(200, "application/json", "{\"ok\":true}");
   }
+}
+
+// ------------------------------------------------------------------ knob settings page
+
+static void addActionSelect(String& h, const char* name, const char* label, const String& current) {
+  h += F("<label>");
+  h += label;
+  h += F("</label><select name=\"");
+  h += name;
+  h += F("\">");
+  for (int i = 0; i < KNOB_ACTION_COUNT; i++) {
+    h += F("<option value=\"");
+    h += KNOB_ACTIONS[i].key;
+    h += current == KNOB_ACTIONS[i].key ? F("\" selected>") : F("\">");
+    h += KNOB_ACTIONS[i].label;
+    h += F("</option>");
+  }
+  h += F("</select>");
+}
+
+static void addRange(String& h, const char* name, const char* label, int value, int lo, int hi,
+                     const char* unit) {
+  h += F("<label>");
+  h += label;
+  h += F(": <b><span id=\"v_");
+  h += name;
+  h += F("\">");
+  h += value;
+  h += F("</span>");
+  h += unit;
+  h += F("</b></label><input type=\"range\" name=\"");
+  h += name;
+  h += F("\" min=\"");
+  h += lo;
+  h += F("\" max=\"");
+  h += hi;
+  h += F("\" value=\"");
+  h += value;
+  h += F("\" oninput=\"document.getElementById('v_");
+  h += name;
+  h += F("').textContent=this.value\">");
+}
+
+static void sendKnobPage() {
+  String h = pageHead("Knob Settings");
+  h.reserve(7000);
+  h += F("<h1>Knob</h1>");
+  if (g_server.hasArg("saved")) h += F("<div class=\"card\">Saved ✓</div>");
+  h += F("<div class=\"card\"><b>Live:</b> controls <span id=\"kt\">…</span><br>"
+         "Last input: <span id=\"ki\">…</span><p class=\"hint\">Turn or press the knob to test "
+         "the wiring. Pins: CLK=GPIO");
+  h += KNOB_PIN_CLK;
+  h += F(", DT=GPIO");
+  h += KNOB_PIN_DT;
+  h += F(", SW=GPIO");
+  h += KNOB_PIN_SW;
+  h += F("</p></div><form method=\"post\" action=\"/knob\">");
+
+  h += F("<div class=\"card\"><b>Bulbs this knob controls</b>");
+  for (int i = 0; i < g_bulbCount; i++) {
+    const Bulb& b = g_bulbs[i];
+    h += F("<label style=\"color:inherit\"><input type=\"checkbox\" name=\"t\" value=\"");
+    h += htmlEscape(b.cfg.id);
+    h += g_knob.targets.length() && knobIsSelected(b) ? F("\" checked> ") : F("\"> ");
+    h += htmlEscape(b.cfg.name);
+    h += F("</label>");
+  }
+  if (!g_bulbCount) h += F("<p class=\"hint\">No bulbs found yet.</p>");
+  h += F("<p class=\"hint\">Tick none to control every bulb. With several bulbs ticked they move "
+         "together; the “Switch knob to next bulb” action steps through them one at a time "
+         "(the chosen bulb blinks, and after 30 s idle it goes back to all of them).</p></div>");
+
+  h += F("<div class=\"card\"><b>Turning</b>");
+  addRange(h, "slow", "Step when turning slowly", g_knob.slowStep, 1, 20, "%");
+  addRange(h, "fast", "Step when spinning fast", g_knob.fastStep, 1, 50, "%");
+  h += F("<p class=\"hint\">Set both the same to turn off speed-based stepping.</p>"
+         "<label style=\"color:inherit\"><input type=\"checkbox\" name=\"turnon\" value=\"1\"");
+  if (g_knob.turnOn) h += F(" checked");
+  h += F("> Turning up while off switches the light on</label>"
+         "<label style=\"color:inherit\"><input type=\"checkbox\" name=\"rev\" value=\"1\"");
+  if (g_knob.reverse) h += F(" checked");
+  h += F("> Reverse direction</label><label>Encoder type</label><select name=\"spd\">"
+         "<option value=\"4\"");
+  if (g_knob.stepsPerDetent == 4) h += F(" selected");
+  h += F(">Normal (KY-040 and most knobs)</option><option value=\"2\"");
+  if (g_knob.stepsPerDetent == 2) h += F(" selected");
+  h += F(">Half-step (if one click moves 2 steps)</option></select></div>");
+
+  h += F("<div class=\"card\"><b>Button</b>");
+  addActionSelect(h, "click", "Single click", g_knob.click);
+  addActionSelect(h, "dbl", "Double click", g_knob.dbl);
+  h += F("<p class=\"hint\">Leave double click on “Do nothing” so single clicks react instantly.</p>");
+  addActionSelect(h, "hold", "Press &amp; hold", g_knob.hold);
+  addRange(h, "holdms", "Hold time", g_knob.holdMs, 300, 2000, " ms");
+  addRange(h, "night", "Night light level", g_knob.nightPct, 1, 50, "%");
+  h += F("</div><button class=\"primary\" type=\"submit\">Save</button></form>"
+         "<footer><a class=\"btn\" href=\"/\">&larr; Back to lights</a></footer>"
+         "<script>async function k(){try{const j=await (await fetch('/api/knob')).json();"
+         "document.getElementById('kt').textContent=j.target;"
+         "document.getElementById('ki').textContent=j.last}catch(e){}}k();setInterval(k,500)</script>"
+         "</main></body></html>");
+  g_server.send(200, "text/html", h);
+}
+
+static void handleKnobSave() {
+  String targets;
+  for (int i = 0; i < g_server.args(); i++) {
+    if (g_server.argName(i) != "t") continue;
+    if (targets.length()) targets += ",";
+    targets += g_server.arg(i);
+  }
+  g_knob.targets = targets;
+  g_knob.slowStep = constrain(g_server.arg("slow").toInt(), 1, 20);
+  g_knob.fastStep = constrain(g_server.arg("fast").toInt(), 1, 50);
+  g_knob.turnOn = g_server.hasArg("turnon");
+  g_knob.reverse = g_server.hasArg("rev");
+  g_knob.stepsPerDetent = g_server.arg("spd") == "2" ? 2 : 4;
+  g_knob.click = g_server.arg("click");
+  g_knob.dbl = g_server.arg("dbl");
+  g_knob.hold = g_server.arg("hold");
+  g_knob.holdMs = constrain(g_server.arg("holdms").toInt(), 300, 2000);
+  g_knob.nightPct = constrain(g_server.arg("night").toInt(), 1, 50);
+  g_knobFocus = -1;
+  knobSaveSettings();
+  g_server.sendHeader("Location", "/knob?saved=1");
+  g_server.send(303, "text/plain", "");
+}
+
+static void handleKnobState() {
+  JsonDocument d;
+  d["target"] = knobTargetLabel();
+  d["last"] = g_knobLastInput;
+  d["count"] = (int32_t)g_knobDetents;
+  String s;
+  serializeJson(d, s);
+  g_server.send(200, "application/json", s);
 }
 
 static void handleRefresh() {
@@ -312,6 +450,9 @@ static void setupRoutes() {
   g_server.on("/api/set", handleSet);  // GET or POST
   g_server.on("/api/refresh", HTTP_POST, handleRefresh);
   g_server.on("/api/join", HTTP_GET, handleJoin);
+  g_server.on("/knob", HTTP_GET, sendKnobPage);
+  g_server.on("/knob", HTTP_POST, handleKnobSave);
+  g_server.on("/api/knob", HTTP_GET, handleKnobState);
   g_server.onNotFound([] {
     if (g_portal) {  // captive portal: send every unknown URL to the setup page
       g_server.sendHeader("Location", "http://" + WiFi.softAPIP().toString() + "/");
@@ -367,6 +508,7 @@ void setup() {
   delay(200);
   Serial.println("\n=== ESP32 AiDot controller ===");
   loadSettings();
+  knobBegin();
 
   if (!g_cfg.wifiSsid.length()) {
     startPortal(false);
@@ -412,6 +554,7 @@ void loop() {
   } else {
     bulbsLoop();
     discoveryLoop();
+    knobLoop();
   }
 
   if (g_rebootAt && (int32_t)(millis() - g_rebootAt) >= 0) {

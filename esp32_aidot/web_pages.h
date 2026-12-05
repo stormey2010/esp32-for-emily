@@ -40,13 +40,14 @@ static const char PAGE_MAIN[] PROGMEM = R"HTML(<!doctype html><html><head>
 <div id="msg" class="msg" hidden></div>
 <div class="bar"><button onclick="all(1)">All on</button><button onclick="all(0)">All off</button></div>
 <div id="list"><p class="empty">Loading…</p></div>
-<footer><button id="rf" onclick="refresh()">Re-sync bulbs from AiDot</button><a class="btn" href="/setup">Settings</a></footer>
+<p class="hint" id="kn"></p>
+<footer><button id="rf" onclick="refresh()">Re-sync bulbs from AiDot</button><a class="btn" href="/knob">Knob</a><a class="btn" href="/setup">Settings</a></footer>
 </main><script>
 const $=s=>document.querySelector(s),list=$('#list');let bulbs=[];const pend={},busy={};
 const api=p=>fetch(p,{method:'POST'}).then(r=>r.json()).catch(()=>({ok:false}));
 async function poll(){try{render(await (await fetch('/api/state')).json())}catch(e){show('Lost connection to the ESP32…')}}
 function show(t){$('#msg').textContent=t||'';$('#msg').hidden=!t}
-function render(s){show(s.status);
+function render(s){show(s.status);$('#kn').textContent=s.knob&&s.bulbs.length?'Knob controls: '+s.knob:'';
  if(!s.bulbs.length){list.innerHTML='<p class="empty">No bulbs yet. Check Settings, or press “Re-sync bulbs”.</p>';bulbs=[];return}
  if(bulbs.length!==s.bulbs.length||!list.querySelector('.card'))build(s.bulbs);
  s.bulbs.forEach(update);bulbs=s.bulbs}
