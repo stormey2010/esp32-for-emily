@@ -1,0 +1,6 @@
+.pio/
+.vscode/
+# Local reference copies of the upstream sources (not part of this project)
+ha-core-aidot/
+python-aidot-src/
+__pycache__/
