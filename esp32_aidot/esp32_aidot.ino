@@ -17,6 +17,8 @@
 #include <Preferences.h>
 #include <WebServer.h>
 #include <WiFi.h>
+#include <esp_system.h>
+#include <esp_task_wdt.h>
 
 #include "aidot_bulb.h"
 #include "aidot_cloud.h"
@@ -45,6 +47,17 @@ static String g_wifiChoices; // <option>s from the last Wi-Fi scan
 // Portal "join Wi-Fi" progress: 0 idle, 1 trying, 2 connected, 3 failed
 static int g_joinState = 0;
 static uint32_t g_joinStartMs = 0;
+
+// Fail-safes
+static const uint32_t WDT_TIMEOUT_MS = 90000;       // loop frozen this long -> reboot
+static const uint32_t WIFI_LOST_REBOOT_MS = 120000; // Wi-Fi gone this long -> reboot (then setup network)
+static const uint32_t MIN_FREE_HEAP = 16000;        // memory nearly gone -> reboot
+static const uint32_t CRASH_LOOP_LIMIT = 3;         // this many crashes in a row -> safe mode
+static uint32_t g_wifiDownSince = 0, g_wifiRetryAt = 0;
+static uint32_t g_cloudRetryAt = 0, g_cloudRetryGap = 300000;
+static bool g_safeMode = false;
+// Survives a crash/watchdog reset (but not power-off), so we can spot a boot loop.
+RTC_NOINIT_ATTR static uint32_t g_crashMagic, g_crashCount;
 
 // ------------------------------------------------------------------ storage
 
@@ -438,10 +451,18 @@ static void handleJoin() {
   g_server.send(200, "application/json", s);
 }
 
-static void handleReset() {
+// Wipe Wi-Fi, AiDot login, bulbs and knob settings.
+static void factoryReset() {
   g_prefs.begin("aidot", false);
   g_prefs.clear();
   g_prefs.end();
+  g_prefs.begin("knob", false);
+  g_prefs.clear();
+  g_prefs.end();
+}
+
+static void handleReset() {
+  factoryReset();
   String h = pageHead("Erased");
   h += F("<h1>Erased</h1><div class=\"card\">Restarting into setup mode. Join the "
          "<b>ESP32</b> Wi-Fi to configure again.</div></main></body></html>");
@@ -516,16 +537,137 @@ static void startPortal(bool rebootIfIdle) {
                 WiFi.softAPIP().toString().c_str());
 }
 
+// ------------------------------------------------------------------ fail-safes
+
+// Turn the board's own LEDs off. (The red power LED is wired straight to 3.3 V and can't be
+// switched by software.)
+static void boardLedsOff() {
+#if defined(RGB_BUILTIN)
+  rgbLedWrite(RGB_BUILTIN, 0, 0, 0);
+#elif defined(LED_BUILTIN)
+  pinMode(LED_BUILTIN, OUTPUT);
+  digitalWrite(LED_BUILTIN, LOW);
+#elif defined(CONFIG_IDF_TARGET_ESP32)
+  pinMode(2, OUTPUT);  // blue LED on most ESP32 dev boards
+  digitalWrite(2, LOW);
+#endif
+}
+
+// Count crashes in a row. Returns true if we're stuck in a crash loop.
+static bool checkCrashLoop() {
+  esp_reset_reason_t why = esp_reset_reason();
+  bool crash = why == ESP_RST_PANIC || why == ESP_RST_INT_WDT || why == ESP_RST_TASK_WDT ||
+               why == ESP_RST_WDT || why == ESP_RST_BROWNOUT;
+  if (g_crashMagic != 0xA1D07 || !crash) g_crashCount = 0;
+  g_crashMagic = 0xA1D07;
+  if (crash) {
+    g_crashCount++;
+    Serial.printf("[safe] restarted after a crash (reason %d), %u in a row\n", (int)why,
+                  (unsigned)g_crashCount);
+  }
+  return g_crashCount >= CRASH_LOOP_LIMIT;
+}
+
+static void startWatchdog() {
+  esp_task_wdt_config_t c = {};
+  c.timeout_ms = WDT_TIMEOUT_MS;
+  c.idle_core_mask = 0;
+  c.trigger_panic = true;  // panic -> automatic reboot
+  if (esp_task_wdt_reconfigure(&c) != ESP_OK) esp_task_wdt_init(&c);
+  esp_task_wdt_add(NULL);  // watch the loop task
+}
+
+// Hold the board's BOOT button for 5 s at any time -> erase everything, restart in setup mode.
+#if defined(CONFIG_IDF_TARGET_ESP32C3) || defined(CONFIG_IDF_TARGET_ESP32C6)
+static const int BOOT_BTN = 9;
+#else
+static const int BOOT_BTN = 0;
+#endif
+static void bootButtonLoop() {
+  static uint32_t downSince = 0;
+  if (digitalRead(BOOT_BTN) == LOW) {
+    if (!downSince) {
+      downSince = millis() | 1;
+      Serial.println("[safe] BOOT button held - keep holding 5 s to erase all settings");
+    } else if (millis() - downSince > 5000) {
+      Serial.println("[safe] erasing all settings and restarting into setup");
+      factoryReset();
+      delay(200);
+      ESP.restart();
+    }
+  } else {
+    downSince = 0;
+  }
+}
+
+static void failsafeLoop() {
+  const uint32_t now = millis();
+  esp_task_wdt_reset();
+  bootButtonLoop();
+
+  // After 2 minutes of running fine, forget earlier crashes.
+  if (g_crashCount && now > 120000) g_crashCount = 0;
+
+  if (ESP.getFreeHeap() < MIN_FREE_HEAP) {
+    Serial.println("[safe] memory almost full - restarting");
+    delay(100);
+    ESP.restart();
+  }
+
+  if (g_portal) return;
+
+  // Wi-Fi dropped while running: keep retrying; if it stays down, reboot. If it's still
+  // unreachable at boot, the ESP32 setup network comes up (and retries every 3 minutes).
+  if (WiFi.status() != WL_CONNECTED) {
+    if (!g_wifiDownSince) {
+      g_wifiDownSince = now | 1;
+      g_wifiRetryAt = now + 10000;
+      Serial.println("[wifi] connection lost - retrying");
+      bulbsDisconnectAll();
+    } else if (now - g_wifiDownSince > WIFI_LOST_REBOOT_MS) {
+      Serial.println("[wifi] still down after 2 min - restarting");
+      delay(100);
+      ESP.restart();
+    } else if ((int32_t)(now - g_wifiRetryAt) >= 0) {
+      g_wifiRetryAt = now + 15000;
+      WiFi.reconnect();
+    }
+    return;
+  }
+  if (g_wifiDownSince) {
+    Serial.printf("[wifi] back, IP %s\n", WiFi.localIP().toString().c_str());
+    g_wifiDownSince = 0;
+    discoveryRestart();
+  }
+
+  // No bulbs yet (e.g. the AiDot cloud was down at setup): retry, backing off to once an hour.
+  if (g_bulbCount == 0 && g_cfg.email.length() && (int32_t)(now - g_cloudRetryAt) >= 0) {
+    if (g_cloudRetryAt) {
+      Serial.println("[cloud] retrying bulb download");
+      syncFromCloud();
+      g_cloudRetryGap = min<uint32_t>(g_cloudRetryGap * 2, 3600000);
+    }
+    g_cloudRetryAt = now + g_cloudRetryGap;
+  }
+}
+
 // ------------------------------------------------------------------ main
 
 void setup() {
   Serial.begin(115200);
   delay(200);
+  boardLedsOff();
   Serial.println("\n=== ESP32 AiDot controller ===");
+  pinMode(BOOT_BTN, INPUT_PULLUP);
+  g_safeMode = checkCrashLoop();
   loadSettings();
-  knobBegin();
+  if (!g_safeMode) knobBegin();
 
-  if (!g_cfg.wifiSsid.length()) {
+  if (g_safeMode) {
+    Serial.println("[safe] crashed several times in a row - starting the setup network only");
+    g_status = "The ESP32 kept crashing, so it started in safe mode.";
+    startPortal(true);  // goes back to normal after 3 min if nobody connects
+  } else if (!g_cfg.wifiSsid.length()) {
     startPortal(false);
   } else if (!connectWifi()) {
     Serial.println("[wifi] couldn't connect — starting setup portal (will retry in 3 min)");
@@ -545,9 +687,11 @@ void setup() {
 
   setupRoutes();
   g_server.begin();
+  startWatchdog();
 }
 
 void loop() {
+  failsafeLoop();
   g_server.handleClient();
 
   if (g_portal) {

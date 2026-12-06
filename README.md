@@ -48,6 +48,7 @@ Your knob has 5 pins: **CLK, DT, SW, +, GND**. Connect them like this:
 - Connect **+ to 3V3, not 5V or VIN**. The knob's pull-up resistors connect to `+`, so 5 V there would put 5 V on the ESP32's pins.
 - These pins were picked because they're safe on every common dev board: they aren't boot or flash pins, and they have internal pull-ups.
 - **Different pins:** edit `KNOB_DEFAULT_CLK` / `DT` / `SW` at the top of `esp32_aidot/knob.h`. Or, in PlatformIO, add `build_flags = -DKNOB_PIN_CLK=26 -DKNOB_PIN_DT=27 -DKNOB_PIN_SW=14` to `platformio.ini`. On the classic ESP32, avoid GPIO 0, 2, 5, 12, 15 and 6–11 (boot and flash pins). Avoid 34–39 for SW, because those pins have no pull-ups.
+- **Test the wiring:** `tools/knob_test` is a small test program. Flash it with `python -m platformio run -d tools/knob_test -t upload`, open the serial monitor (`python -m platformio device monitor -b 115200`), and it walks you through turning, clicking and holding, printing the brightness % as you go. Re-flash the main firmware afterwards; your settings are kept.
 - **Check the wiring:** open the **Knob** page (below). Its *Live* box shows each turn and click as it happens. If turning right makes the light dimmer, tick **Reverse direction**.
 
 ## 3. Set it up (first boot)
@@ -80,7 +81,21 @@ For example `http://192.168.1.57/`. It's plain HTTP on **port 80**, so you don't
   - **Switch knob to next bulb:** each use moves the knob to the next ticked bulb on its own, then back to all of them. The selected bulb blinks so you can see which one it is. After 30 s without use, it goes back to controlling all ticked bulbs.
 - **Re-sync bulbs from AiDot**: press this after adding or removing bulbs in the AiDot app.
 - **Settings**: change your Wi-Fi or AiDot login, or **Erase everything**, which wipes all settings and goes back to the `ESP32` setup Wi-Fi.
-- If the ESP32 can't join your Wi-Fi when it boots (for example, the router is down), it brings the `ESP32` setup network back. If nobody connects, it retries your Wi-Fi every 3 minutes.
+
+### If something goes wrong (it fixes itself)
+
+| Problem | What the ESP32 does |
+|---|---|
+| Can't join your Wi-Fi at boot (router down, password changed) | Brings the **`ESP32`** setup network back so you can fix it. If nobody connects, it retries your Wi-Fi every 3 minutes. |
+| Wi-Fi drops while running | Retries every 15 s. If it's still down after 2 minutes, it restarts, which brings the `ESP32` setup network up (see above). |
+| The program freezes | A watchdog restarts it after 90 s. |
+| It crashes | It restarts automatically. After 3 crashes in a row it starts in **safe mode**: just the `ESP32` setup network, so you can change settings. |
+| Memory runs low | It restarts. |
+| AiDot cloud unreachable during setup | It keeps retrying the bulb download, every 5 minutes at first and backing off to once an hour. |
+| A bulb goes offline | It reconnects automatically. |
+| You want to start over | Hold the board's **BOOT** button for 5 seconds, or press **Erase everything** in Settings. Wi-Fi, login, bulbs and knob settings are all wiped and it restarts in setup mode. |
+
+The board's blue LED is kept off. The red power LED is hard-wired, so it can't be turned off in software.
 
 ### HTTP API (for scripts, buttons, other automations)
 
